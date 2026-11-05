@@ -69,6 +69,8 @@ struct Handshake {
     started: Instant,
     /// after REKEY_TIMEOUT + some jitter
     retry_at: Instant,
+    /// an outbound packet is waiting on this handshake, send it on resp
+    data_pending: bool,
 }
 
 #[derive(Default)]
@@ -306,6 +308,7 @@ impl Session {
         s: &mut PeerState,
         out: &mut [u8],
         now: Instant,
+        data_pending: bool,
     ) -> Result<usize> {
         let mut hs = build_initiator(&self.priv_key, &peer.pub_key)?;
         let local_index = self.set_peer_index(peer.clone());
@@ -326,6 +329,7 @@ impl Session {
             local_index,
             started: now,
             retry_at: now + Self::retry_delay(),
+            data_pending,
         });
         Ok(len)
     }
@@ -348,13 +352,14 @@ impl Session {
 
             if let Some(handshake) = &s.handshake {
                 let started = handshake.started;
+                let data_pending = handshake.data_pending;
                 if now.duration_since(started) >= REKEY_ATTEMPT_TIME {
                     // give up
                     let index = handshake.local_index;
                     s.handshake = None;
                     self.delete_index(index);
                 } else if now >= handshake.retry_at
-                    && let Ok(len) = self.start_handshake(peer, &mut s, &mut buf, now) {
+                    && let Ok(len) = self.start_handshake(peer, &mut s, &mut buf, now, data_pending) {
                     // a retransmission is a new initiation but keep deadline
                     if let Some(handshake) = &mut s.handshake {
                         handshake.started = started;
@@ -362,13 +367,13 @@ impl Session {
                     msgs.push((buf[..len].to_vec(), endpoint));
                 }
             } else if s.needs_rekey
-                && let Ok(len) = self.start_handshake(peer, &mut s, &mut buf, now) {
+                && let Ok(len) = self.start_handshake(peer, &mut s, &mut buf, now, false) {
                 msgs.push((buf[..len].to_vec(), endpoint));
                 s.needs_rekey = false;
             } else if s
                 .last_sent_noreply
                 .is_some_and(|t| now.duration_since(t) >= KEEPALIVE_TIMEOUT + REKEY_TIMEOUT)
-                && let Ok(len) = self.start_handshake(peer, &mut s, &mut buf, now) {
+                && let Ok(len) = self.start_handshake(peer, &mut s, &mut buf, now, false) {
                 s.last_sent_noreply = None;
                 msgs.push((buf[..len].to_vec(), endpoint));
                 s.needs_rekey = false;
@@ -439,11 +444,21 @@ impl Session {
             return Ok((len, Some(endpoint)))
         }
 
-        if s.handshake.is_some() {
+        /*
+        // no keys to send under: this packet would wait for the handshake
+        if let Some(handshake) = s.handshake.as_mut() {
+            // uncomment when queuing added
+            // handshake.data_pending = true;
             return Ok((0, None))
         }
-        
-        let len = self.start_handshake(peer, s, out, Instant::now())?;
+        */
+
+        // replace with commented out if statement when queuing added
+        if s.handshake.is_some() {
+          return Ok((0, None))
+        }
+
+        let len = self.start_handshake(peer, s, out, Instant::now(), false)?; // set true when queuing added
         return Ok((len, Some(endpoint)))
     }
 
@@ -522,6 +537,7 @@ impl Session {
                 let Some(handshake) = s.handshake.take() else {
                     unreachable!("matched above and the lock is held throughout")
                 };
+                let data_pending = handshake.data_pending;
                 let kp = Keypair { ts: handshake.hs.into_transport_mode()?, local_index, remote_index, created: now, initiated: true };
 
                 // a handshake in the other direction left the peer's keys in next, and peer
@@ -536,6 +552,19 @@ impl Session {
                     s.needs_rekey = false;
                 } else {
                     self.install_cur(&mut s, kp);
+                }
+
+                // the responder cannot send until a packet arrives under these
+                // keys. If no packets queued, send empty keepalive message
+                if !data_pending {
+                    let Some(kp) = s.cur.as_mut() else {
+                        unreachable!("installed above and the lock is held throughout")
+                    };
+                    let len = write_transport_msg(&mut kp.ts, &[], kp.remote_index, out)?;
+                    s.keepalive_since = None;
+                    return Ok((len, Destination::Socket));
+                } else {
+                    // send queued packets in here
                 }
 
                 return Ok((0, Destination::Null));
@@ -577,6 +606,17 @@ impl Session {
                   s.needs_rekey = true;
                 }
 
+                // peer sent a message under the new keypair: promote it to cur
+                if s.next.as_ref().is_some_and(|kp| kp.local_index == local_index)
+                    && let Some(kp) = s.next.take() {
+                    self.install_cur(&mut s, kp);
+                }
+
+                if *peer.endpoint.read().unwrap() != Some(src_endpoint) {
+                    let mut endpoint = peer.endpoint.write().unwrap();
+                    *endpoint = Some(src_endpoint);
+                }
+
                 // a keepalive is an empty transport message: nothing to do
                 if len == 0 {
                     return Ok((0, Destination::Null));
@@ -599,17 +639,6 @@ impl Session {
                 // KEEPALIVE_TIMEOUT, unless we send one of our own first
                 s.keepalive_since.get_or_insert(now);
 
-                // data under a responder's unconfirmed keypair proves the peer
-                // has these keys, so it becomes the session in use
-                if s.next.as_ref().is_some_and(|kp| kp.local_index == local_index)
-                    && let Some(kp) = s.next.take() {
-                    self.install_cur(&mut s, kp);
-                }
-
-                if *peer.endpoint.read().unwrap() != Some(src_endpoint) {
-                    let mut endpoint = peer.endpoint.write().unwrap();
-                    *endpoint = Some(src_endpoint);
-                }
                 return Ok((len, Destination::Tun));
             },
             _ => Err(anyhow!("unknown message type")),
@@ -857,6 +886,77 @@ mod tests {
         let mut wire = [0u8; 1500];
         let (len, _) = a.write_outbound_msg(&pkt, &mut wire).unwrap();
         assert!(len == 0 || wire[0] == MSG_INIT, "responder must not send under next");
+    }
+
+    #[test]
+    #[ignore] // fails since queuing not added yet
+    pub fn handshake_tracks_whether_data_is_pending() {
+        let pending = |b: &Session| {
+            peer_a_of(b).state.lock().unwrap().handshake.as_ref().unwrap().data_pending
+        };
+        let pkt = ip_packet(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1));
+        let mut wire = [0u8; 1500];
+
+        // a data packet starts the first handshake
+        let (_, b) = create_session_pair();
+        b.write_outbound_msg(&pkt, &mut wire).unwrap();
+        assert!(pending(&b));
+
+        // and a retransmission is the same handshake
+        peer_a_of(&b).state.lock().unwrap()
+            .rewind(REKEY_TIMEOUT + Duration::from_millis(REKEY_TIMEOUT_JITTER_MAX_MS));
+        assert_eq!(b.tick(Instant::now())[0].0[0], MSG_INIT);
+        assert!(pending(&b), "carried over to the retry");
+
+        // a timer starts a re-key while data still goes out under cur
+        let (_, b) = established_pair();
+        peer_a_of(&b).state.lock().unwrap().needs_rekey = true;
+        assert_eq!(b.tick(Instant::now())[0].0[0], MSG_INIT);
+        assert!(!pending(&b));
+
+        // until the keys are gone and a packet has to wait
+        peer_a_of(&b).state.lock().unwrap().cur = None;
+        assert_eq!(b.write_outbound_msg(&pkt, &mut wire).unwrap(), (0, None));
+        assert!(pending(&b));
+    }
+
+    #[test]
+    pub fn initiator_keepalive_confirms_responder_keys() {
+        let (a, b) = create_session_pair();
+        let pkt = ip_packet(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1));
+        let mut wire = [0u8; 1500];
+        let mut scratch = [0u8; 1500];
+
+        let (len, _) = b.write_outbound_msg(&pkt, &mut wire).unwrap();
+        let (len, _) = a.write_inbound_msg(&wire[..len], &mut scratch, b_addr()).unwrap();
+
+        // the keepalive is for a handshake with nothing waiting on it
+        peer_a_of(&b).state.lock().unwrap().handshake.as_mut().unwrap().data_pending = false;
+
+        // completing the handshake answers with an empty transport message
+        let (len, dst) = b.write_inbound_msg(&scratch[..len], &mut wire, a_addr()).unwrap();
+        assert_eq!(dst, Destination::Socket);
+        assert_eq!(wire[0], MSG_TRANSPORT);
+        assert_eq!(len, TRANSPORT_OVERHEAD, "empty payload");
+        assert!(peer_a_of(&b).state.lock().unwrap().last_sent_noreply.is_none(), "a keepalive is not data");
+
+        // which confirms the responder's keys, and its new address, with no data sent
+        let roamed = SocketAddr::from_str("172.16.0.9:51820").unwrap();
+        let (len, dst) = a.write_inbound_msg(&wire[..len], &mut scratch, roamed).unwrap();
+        assert_eq!((len, dst), (0, Destination::Null));
+        let peer_b = a.peer_by_ip(u32::from(Ipv4Addr::new(10, 0, 0, 2))).unwrap();
+        {
+            let s = peer_b.state.lock().unwrap();
+            assert!(s.next.is_none() && s.cur.is_some(), "next promoted by the keepalive");
+        }
+        assert_eq!(*peer_b.endpoint.read().unwrap(), Some(roamed));
+
+        // so the responder can send straight away
+        let reply = ip_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let (len, _) = a.write_outbound_msg(&reply, &mut wire).unwrap();
+        assert_eq!(wire[0], MSG_TRANSPORT);
+        let (_, dst) = b.write_inbound_msg(&wire[..len], &mut scratch, a_addr()).unwrap();
+        assert_eq!(dst, Destination::Tun);
     }
 
     #[test]
