@@ -1,4 +1,4 @@
-use std::{env, net::{Ipv4Addr, SocketAddrV4}, str::FromStr, sync::Arc};
+use std::{env, net::{Ipv4Addr, SocketAddrV4}, str::FromStr, sync::Arc, time::{Duration, Instant}};
 
 use anyhow::Result;
 use tokio::{net::UdpSocket};
@@ -69,6 +69,22 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Timers: expire spent keypairs, re-send unanswered handshakes,
+    // re-key before the session ages out, send keepalives
+    let session_timer = session.clone();
+    let sock_timer = sock.clone();
+    let timer_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            ticker.tick().await;
+            for (msg, addr) in session_timer.tick(Instant::now()) {
+                if let Err(e) = sock_timer.send_to(&msg, addr).await {
+                    eprintln!("{e}");
+                }
+            }
+        }
+    });
+
     // UDP to TUN: responder
     let in_handle = tokio::spawn(async move {
         let mut buf = [0u8; MAX_DATAGRAM_LEN];
@@ -98,7 +114,7 @@ async fn main() -> Result<()> {
         }
     });
 
-    tokio::try_join!(out_handle, in_handle)?;
+    tokio::try_join!(out_handle, in_handle, timer_handle)?;
   Ok(())
 }
 
