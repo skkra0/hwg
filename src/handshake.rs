@@ -8,7 +8,7 @@ use ip_network_table::IpNetworkTable;
 use snow::{Builder, HandshakeState, params::NoiseParams, TransportState};
 use tai64::Tai64N;
 
-use crate::{conf::PeerConfig, ipv4::Ipv4Header};
+use crate::{conf::PeerConfig, packet::{dst_v4, src_v4}};
 
 /// section 6.1: timers
 /// After this much time a sender starts a new handshake
@@ -408,8 +408,8 @@ impl Session {
     }
 
     pub fn write_outbound_msg (&self, buf: &[u8], out: &mut [u8]) -> Result<(usize, Option<SocketAddr>)> {
-        let dst_addr = Ipv4Header::try_from(buf).map_err(|e| anyhow!(e))?.dst_addr;
-
+        let dst_addr = dst_v4(buf).ok_or_else(|| anyhow!("not ipv4 packet"))?;
+        
         if out.is_empty() {
             return Err(anyhow!("output buffer is empty"));
         }
@@ -640,7 +640,8 @@ impl Session {
                     return Ok((0, Destination::Null));
                 }
 
-                let src_addr = Ipv4Header::try_from(&out[..len]).map_err(|e| anyhow!(e))?.src_addr;
+                let src_addr = src_v4(&out[..len]).ok_or_else(|| anyhow!("bad ipv4 packet"))?;
+
                 let mut matches = false;
                 for net in &peer.allowed_ips {
                     if net.contains(src_addr.into()) {
@@ -741,16 +742,16 @@ mod tests {
         return (Session::new(priv_1, peers1), Session::new(priv_2, peers2))
     }
 
-    fn write_valid_ip_packet(out: &mut [u8], dst_addr: Ipv4Addr) {
-        let header = Ipv4Header::new(
-            6,
-            64, 
-            u32::from(Ipv4Addr::new(127, 0, 0, 1)),
-            u32::from(dst_addr),
-            0
-        );
+    /// Write the parts of an IPv4 header the session reads: version, src, dst
+    fn write_ip_header(out: &mut [u8], src_addr: Ipv4Addr, dst_addr: Ipv4Addr) {
+        out[..20].fill(0);
+        out[0] = 0x45; // version 4, ihl 5
+        out[12..16].copy_from_slice(&src_addr.octets());
+        out[16..20].copy_from_slice(&dst_addr.octets());
+    }
 
-        header.write_to(out).unwrap();
+    fn write_valid_ip_packet(out: &mut [u8], dst_addr: Ipv4Addr) {
+        write_ip_header(out, Ipv4Addr::new(127, 0, 0, 1), dst_addr);
     }
 
     
@@ -780,7 +781,7 @@ mod tests {
         let mut out = [0u8; 1420 + TRANSPORT_OVERHEAD];
         let (session, _) = create_session_pair();
         let err = session.write_outbound_msg(&packet[..20], &mut out).unwrap_err();
-        assert!(err.to_string().contains("ipv4:"));
+        assert!(err.to_string().contains("not ipv4"));
     }
 
     #[test]
@@ -809,15 +810,7 @@ mod tests {
     pub fn outbound_full_mtu_packet_succeeds() {
         let (_, session) = create_session_pair();
         let mut packet = [0u8; 1420];
-        let header = Ipv4Header::new(
-            6,
-            64, 
-            u32::from(Ipv4Addr::new(127, 0, 0, 1)),
-            u32::from(Ipv4Addr::new(10, 0, 0, 1)),
-            1420 - 20 // MTU - header length
-        );
-        let len = header.write_to(&mut packet).unwrap();
-        assert_eq!(len, 20);
+        write_valid_ip_packet(&mut packet, Ipv4Addr::new(10, 0, 0, 1));
         let mut out = [0u8; 1420 + TRANSPORT_OVERHEAD];
         session.write_outbound_msg(&packet, &mut out).unwrap();
     }
@@ -826,14 +819,7 @@ mod tests {
     pub fn responder_accepts_init_replies() {
         let (session_resp, session_init) = create_session_pair();
         let mut packet = [0u8; 1420];
-        let header = Ipv4Header::new(
-            6,
-            64, 
-            u32::from(Ipv4Addr::new(10, 0, 0, 2)),
-            u32::from(Ipv4Addr::new(10, 0, 0, 1)),
-            0
-        );
-        header.write_to(&mut packet).unwrap();
+        write_ip_header(&mut packet, Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1));
         let mut out = [0u8; 1420 + TRANSPORT_OVERHEAD];
         let (len, _) = session_init.write_outbound_msg(&packet[..20], &mut out).unwrap();
         let (_, dst) = session_resp.write_inbound_msg(&out[..len], &mut packet, SocketAddr::from_str("123.0.0.2:20").unwrap()).unwrap();
@@ -847,14 +833,7 @@ mod tests {
         let (_, session_init) = create_session_pair();
         let session_resp = Session::new(parse_key("SIm73P9zPRQJVycqSUPILXnu31/6ibqVBPMav5T6AEM=").unwrap(), Vec::new());
         let mut packet = [0u8; 1420];
-        let header = Ipv4Header::new(
-            6,
-            64, 
-            u32::from(Ipv4Addr::new(127, 0, 0, 1)),
-            u32::from(Ipv4Addr::new(10, 0, 0, 1)),
-            0
-        );
-        header.write_to(&mut packet).unwrap();
+        write_valid_ip_packet(&mut packet, Ipv4Addr::new(10, 0, 0, 1));
         let mut out = [0u8; 1420 + TRANSPORT_OVERHEAD];
         let (len, _) = session_init.write_outbound_msg(&packet[..20], &mut out).unwrap();
         let err = session_resp.write_inbound_msg(&out[..len], &mut packet, SocketAddr::from_str("172.16.0.1:51820").unwrap()).unwrap_err();
@@ -863,9 +842,7 @@ mod tests {
 
     fn ip_packet(from: Ipv4Addr, to: Ipv4Addr) -> [u8; 20] {
         let mut pkt = [0u8; 20];
-        Ipv4Header::new(6, 64, u32::from(from), u32::from(to), 0)
-            .write_to(&mut pkt)
-            .unwrap();
+        write_ip_header(&mut pkt, from, to);
         pkt
     }
 
@@ -1385,15 +1362,7 @@ mod tests {
     pub fn outbound_undersized_buffer_errors_not_panics() {
         let (_, b) = established_pair();
         let mut pkt = [0u8; 1420];
-        Ipv4Header::new(
-            6,
-            64,
-            u32::from(Ipv4Addr::new(10, 0, 0, 2)),
-            u32::from(Ipv4Addr::new(10, 0, 0, 1)),
-            1420 - 20,
-        )
-        .write_to(&mut pkt)
-        .unwrap();
+        write_ip_header(&mut pkt, Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1));
 
         // an MTU-sized buffer has no room for the transport header and tag
         let mut out = [0u8; 1420];
@@ -1460,17 +1429,9 @@ mod tests {
         let mut plain = [0u8; 1500];
 
         for i in 0..10u8 {
-            // vary the ttl so the packets differ, letting write_to recompute the checksum
-            let mut pkt = [0u8; 20];
-            Ipv4Header::new(
-                6,
-                64 - i,
-                u32::from(Ipv4Addr::new(10, 0, 0, 2)),
-                u32::from(Ipv4Addr::new(10, 0, 0, 1)),
-                0,
-            )
-            .write_to(&mut pkt)
-            .unwrap();
+            // vary the ttl so the packets differ
+            let mut pkt = ip_packet(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1));
+            pkt[8] = 64 - i;
             let (len, _) = b.write_outbound_msg(&pkt, &mut wire).unwrap();
             let (len, dst) = a.write_inbound_msg(&wire[..len], &mut plain, b_addr()).unwrap();
             assert_eq!(dst, Destination::Tun, "packet {i}");

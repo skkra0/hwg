@@ -7,7 +7,7 @@ use tun_rs::DeviceBuilder;
 use crate::{handshake::{Session, Destination, TRANSPORT_OVERHEAD}};
 
 mod handshake;
-mod ipv4;
+mod packet;
 mod conf;
 
 // Largest plaintext accepted by the tun
