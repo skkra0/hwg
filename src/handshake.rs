@@ -30,7 +30,7 @@ pub const REKEY_TIMEOUT_JITTER_MAX_MS: u64 = 333;
 /// Message count at which the initiator starts a new handshake
 pub const REKEY_AFTER_MESSAGES: u64 = 1 << 60;
 /// Message count past which keypair may not be used
-pub const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13) - 1;
+pub const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
 
 pub struct Session {
     pub priv_key: [u8;32],
@@ -82,6 +82,8 @@ pub struct PeerState {
     /// silent after KEEPALIVE_TIMEOUT + REKEY_TIMEOUT is gone,
     /// because a live one should have sent a keepalive
     last_sent_noreply: Option<Instant>,
+    /// last timestamp seen
+    last_timestamp: [u8;12],
     /// old keypair, has been replaced with cur, may be needed for in flight packets
     prev: Option<Keypair>,
     /// current keypair
@@ -491,6 +493,13 @@ impl Session {
                 };
 
                 let mut s = peer.state.lock().map_err(|e| anyhow!("cannot obtain lock: {e}"))?;
+
+                // check for increasing timestamp
+                // timestamp is big-endian
+                if timestamp <= s.last_timestamp {
+                  return Err(anyhow!("invalid timestamp"));
+                }
+
                 let remote_index = index;
                 let local_index = self.set_peer_index(peer.clone());
                 let res = write_handshake_resp(remote_index, local_index, &mut hs, out).and_then(|len| Ok((len, hs.into_transport_mode()?)));
@@ -509,6 +518,9 @@ impl Session {
                     self.delete_index(old.local_index);
                 }
                 *peer.endpoint.write().unwrap() = Some(src_endpoint);
+
+                s.last_timestamp = timestamp;
+
                 return Ok((len, Destination::Socket));
             },
             MSG_RESP => {
@@ -552,6 +564,12 @@ impl Session {
                     s.needs_rekey = false;
                 } else {
                     self.install_cur(&mut s, kp);
+                }
+
+                // update endpoint
+                if *peer.endpoint.read().unwrap() != Some(src_endpoint) {
+                    let mut endpoint = peer.endpoint.write().unwrap();
+                    *endpoint = Some(src_endpoint);
                 }
 
                 // the responder cannot send until a packet arrives under these

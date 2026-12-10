@@ -42,13 +42,13 @@ over UDP.
 
    ```ini
    [Interface]
-   Address = 10.0.0.1
+   Address = 10.0.0.1/24
    ListenPort = 51820
    PrivateKey = <contents of priv-1.pem>
 
    [Peer]
    PublicKey = <contents of pub-2.pem>
-   AllowedIPs = 10.0.0.2
+   AllowedIPs = 10.0.0.2/32
    Endpoint = 172.16.0.2:51820
    ```
 
@@ -56,13 +56,13 @@ over UDP.
 
    ```ini
    [Interface]
-   Address = 10.0.0.2
+   Address = 10.0.0.2/24
    ListenPort = 51820
    PrivateKey = <contents of priv-2.pem>
 
    [Peer]
    PublicKey = <contents of pub-1.pem>
-   AllowedIPs = 10.0.0.1
+   AllowedIPs = 10.0.0.0/24
    ```
 
 4. Run the binary in each namespace
