@@ -4,11 +4,16 @@ use anyhow::Result;
 use tokio::{net::UdpSocket};
 use tun_rs::DeviceBuilder;
 
-use crate::{handshake::{Session, Destination, TRANSPORT_OVERHEAD}};
+use crate::{message::TRANSPORT_OVERHEAD, session::{Destination, Session}};
 
-mod handshake;
-mod packet;
 mod conf;
+mod handshake;
+mod keypair;
+mod message;
+mod packet;
+mod session;
+#[cfg(test)]
+mod testing;
 
 // Largest plaintext accepted by the tun
 const MTU: u16 = 1420;

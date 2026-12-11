@@ -5,22 +5,22 @@ use ip_network::Ipv4Network;
 use ipnet::Ipv4Net;
 
 #[derive(Debug, Clone, Copy)]
-pub struct InterfaceConfig {
-    pub addr: Ipv4Net,
-    pub listen_port: u16,
-    pub priv_key: [u8; 32],
+pub(crate) struct InterfaceConfig {
+    pub(crate) addr: Ipv4Net,
+    pub(crate) listen_port: u16,
+    pub(crate) priv_key: [u8; 32],
 }
 
 #[derive(Debug, Clone)]
-pub struct PeerConfig {
-    pub pub_key: [u8;32],
-    pub allowed_ips: Vec<Ipv4Network>,
-    pub endpoint: Option<SocketAddr>,
+pub(crate) struct PeerConfig {
+    pub(crate) pub_key: [u8;32],
+    pub(crate) allowed_ips: Vec<Ipv4Network>,
+    pub(crate) endpoint: Option<SocketAddr>,
 }
 
-pub struct Config {
-    pub interface: InterfaceConfig,
-    pub peers: Vec<PeerConfig>, 
+pub(crate) struct Config {
+    pub(crate) interface: InterfaceConfig,
+    pub(crate) peers: Vec<PeerConfig>, 
 }
 
 impl Debug for Config {
@@ -34,7 +34,7 @@ fn split_key_value(line: &str) -> Result<(&str, &str)> {
     Ok((key.trim(), value.trim()))
 }
 
-pub fn parse_key(value: &str) -> Result<[u8;32]> {
+pub(crate) fn parse_key(value: &str) -> Result<[u8;32]> {
     let bytes = STANDARD.decode(value)?;
     let key: [u8; 32] = bytes
         .try_into()
@@ -222,7 +222,7 @@ fn read_from_reader(mut bufreader: impl BufRead) -> Result<Config> {
     })
 }
 
-pub fn read_from_file(fname: &str) -> Result<Config> {
+pub(crate) fn read_from_file(fname: &str) -> Result<Config> {
     let file: File = File::open(fname)?;
     read_from_reader(io::BufReader::new(file))
 }
