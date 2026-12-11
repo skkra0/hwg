@@ -59,13 +59,17 @@ async fn main() -> Result<()> {
         let mut ct = [0u8; MAX_DATAGRAM_LEN];
         loop {
             // read the IP packet in place
-            let n = dev_out.recv(&mut buf).await.unwrap();
+            let n = match dev_out.recv(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => return e,
+            };
             match session_out.write_outbound_msg(&buf[..n], &mut ct) {
-                Ok((len, addr)) => {
-                    if len > 0 && let Some(addr) = addr {
-                        sock_out.send_to(&ct[..len], addr).await.unwrap();
+                Ok((len, Some(addr))) if len > 0 => {
+                    if let Err(e) = sock_out.send_to(&ct[..len], addr).await {
+                        eprintln!("send to {addr}: {e}");
                     }
                 }
+                Ok(_) => {}
                 Err(e) => {
                     eprintln!("{e}");
                     continue;
@@ -95,7 +99,11 @@ async fn main() -> Result<()> {
         let mut buf = [0u8; MAX_DATAGRAM_LEN];
         let mut out= [0u8; MTU as usize];
         loop {
-            let (n, src_addr) = sock.recv_from(&mut buf).await.unwrap();
+            let (n, src_addr) = match sock.recv_from(&mut buf).await {
+                Ok(r) => r,
+                Err(e) => { eprintln!("recv from sock: {e}"); continue; },
+            };
+
             if n == 0 { continue; }
 
             match session.write_inbound_msg(&buf[..n], &mut out, src_addr) {
@@ -106,10 +114,14 @@ async fn main() -> Result<()> {
 
                     match dst {
                         Destination::Socket => {
-                            sock.send_to(&out[..len], src_addr).await.unwrap();
+                            if let Err(e) = sock.send_to(&out[..len], src_addr).await {
+                                eprintln!("send to {src_addr}: {e}");
+                            }
                         },
                         Destination::Tun => {
-                            dev.send(&out[..len]).await.unwrap();
+                            if let Err(e) = dev.send(&out[..len]).await {
+                                eprintln!("send to tun: {e}");
+                            }
                         },
                         Destination::Null => {},
                     };
@@ -119,7 +131,12 @@ async fn main() -> Result<()> {
         }
     });
 
-    tokio::try_join!(out_handle, in_handle, timer_handle)?;
+    let result = tokio::select! {
+        r = out_handle => r,
+        r = in_handle => r,
+        r = timer_handle => r,
+    };
+    result?;
   Ok(())
 }
 

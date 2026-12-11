@@ -161,7 +161,7 @@ impl Session {
         let index = u32::from_le_bytes(buf[4..8].try_into().unwrap());
         match t {
             MSG_INIT => {
-                if buf.len() < HANDSHAKE_INIT_LEN {
+                if buf.len() != HANDSHAKE_INIT_LEN {
                     return Err(anyhow!("invalid init"));
                 }
                 let mut hs = build_responder(&self.priv_key)?;
@@ -205,11 +205,12 @@ impl Session {
                 peer.set_endpoint(src_endpoint);
 
                 s.last_timestamp = timestamp;
+                s.last_sent_noreply = None;
 
                 return Ok((len, Destination::Socket));
             },
             MSG_RESP => {
-                if buf.len() < HANDSHAKE_RESP_LEN {
+                if buf.len() != HANDSHAKE_RESP_LEN {
                     return Err(anyhow!("invalid resp"));
                 }
 
@@ -236,6 +237,7 @@ impl Session {
                 };
                 let data_pending = handshake.data_pending;
                 let kp = Keypair::new(handshake.hs.into_transport_mode()?, local_index, remote_index, now, true);
+                s.last_sent_noreply = None;
 
                 // a handshake in the other direction left the peer's keys in next, and peer
                 // already sends under them: keep them in prev so that traffic
@@ -267,7 +269,7 @@ impl Session {
                     // send queued packets in here
                 }
 
-                return Ok((0, Destination::Null));
+                Ok((0, Destination::Null))
             },
             MSG_TRANSPORT => {
                 if buf.len() < TRANSPORT_OVERHEAD {
@@ -319,7 +321,8 @@ impl Session {
                 let src_addr = src_v4(&out[..len]).ok_or_else(|| anyhow!("bad ipv4 packet"))?;
 
                 // cryptokey routing: the peer may only send from its AllowedIPs
-                if !peer.allows(src_addr) {
+                let routes = self.peer_by_ip(src_addr).is_some_and(|arc| Arc::ptr_eq(arc, &peer));
+                if !routes {
                     return Err(anyhow!("source ip does not match"));
                 }
 
@@ -337,6 +340,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::{net::Ipv4Addr, str::FromStr};
+    use ip_network::Ipv4Network;
     use super::*;
     use super::{peer::StateKind, timer::*};
     use crate::{conf::parse_key, message::*, testing::*};
@@ -730,5 +734,59 @@ mod tests {
         let (len, dst) = a.write_inbound_msg(&wire[..len], &mut plain, b_addr()).unwrap();
         assert_eq!(dst, Destination::Tun);
         assert_eq!(&plain[..len], &pkt[..]);
+    }
+
+    #[test]
+    fn handshake_messages_count_as_hearing_from_the_peer() {
+        let pending = |peer: &Peer| peer.state.lock().unwrap().last_sent_noreply.is_some();
+        let (a, b) = established_pair();
+        let peer_a = peer_a_of(&b);
+        let peer_b = a.peer_by_ip(u32::from(Ipv4Addr::new(10, 0, 0, 2))).unwrap().clone();
+        let pkt = ip_packet(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        a.write_outbound_msg(&pkt, &mut [0u8; 1500]).unwrap();
+        assert!(pending(&peer_a) && pending(&peer_b), "both sides sent data with no reply");
+
+        peer_a.state.lock().unwrap().needs_rekey = true;
+        let init = b.tick(Instant::now()).into_iter().map(|(m, _)| m).find(|m| m[0] == MSG_INIT).unwrap();
+        let mut resp = [0u8; 1500];
+        let (len, _) = a.write_inbound_msg(&init, &mut resp, b_addr()).unwrap();
+        assert!(!pending(&peer_b), "an initiation clears the responder's timer");
+
+        b.write_inbound_msg(&resp[..len], &mut [0u8; 1500], a_addr()).unwrap();
+        assert!(!pending(&peer_a), "a response clears the initiator's timer");
+    }
+
+    #[test]
+    fn source_must_route_back_to_the_sending_peer() {
+        let peer_config = |pub_key: [u8; 32], net: &str, endpoint: Option<SocketAddr>| PeerConfig {
+            pub_key,
+            allowed_ips: vec![Ipv4Network::from_str(net).unwrap()],
+            endpoint,
+        };
+        // b's /24 overlaps c's /32: traffic for 10.0.0.5 belongs to c
+        let a = Session::new(parse_key(PRIV_1).unwrap(), vec![
+            peer_config(parse_key(PUB_2).unwrap(), "10.0.0.0/24", None),
+            peer_config([9u8; 32], "10.0.0.5/32", None),
+        ]);
+        let b = Session::new(parse_key(PRIV_2).unwrap(), vec![
+            peer_config(parse_key(PUB_1).unwrap(), "10.0.0.1/32", Some(a_addr())),
+        ]);
+
+        let mut wire = [0u8; 1500];
+        let mut scratch = [0u8; 1500];
+        let (len, _) = b.write_outbound_msg(&ip_packet(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1)), &mut wire).unwrap();
+        let (len, _) = a.write_inbound_msg(&wire[..len], &mut scratch, b_addr()).unwrap();
+        let (len, _) = b.write_inbound_msg(&scratch[..len], &mut wire, a_addr()).unwrap();
+        a.write_inbound_msg(&wire[..len], &mut scratch, b_addr()).unwrap();
+
+        let own = ip_packet(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1));
+        let (len, _) = b.write_outbound_msg(&own, &mut wire).unwrap();
+        let (_, dst) = a.write_inbound_msg(&wire[..len], &mut scratch, b_addr()).unwrap();
+        assert_eq!(dst, Destination::Tun, "b may send from its own range");
+
+        let spoofed = ip_packet(Ipv4Addr::new(10, 0, 0, 5), Ipv4Addr::new(10, 0, 0, 1));
+        let (len, _) = b.write_outbound_msg(&spoofed, &mut wire).unwrap();
+        let err = a.write_inbound_msg(&wire[..len], &mut scratch, b_addr()).unwrap_err();
+        assert!(err.to_string().contains("source ip"), "got: {err}");
     }
 }

@@ -1,5 +1,4 @@
-use std::{net::{Ipv4Addr, SocketAddr}, sync::{Mutex, RwLock}, time::Instant};
-use ip_network::Ipv4Network;
+use std::{net::SocketAddr, sync::{Mutex, RwLock}, time::Instant};
 use snow::HandshakeState;
 use crate::{conf::PeerConfig, keypair::Keypair};
 
@@ -51,7 +50,6 @@ impl PeerState {
 
 pub(crate) struct Peer {
     pub(super) pub_key: [u8; 32],
-    allowed_ips: Vec<Ipv4Network>,
     endpoint: RwLock<Option<SocketAddr>>,
     pub(super) state: Mutex<PeerState>,
 }
@@ -68,18 +66,12 @@ impl Peer {
             *self.endpoint.write().unwrap() = Some(addr);
         }
     }
-
-    pub(super) fn allows(&self, addr: u32) -> bool {
-        let addr = Ipv4Addr::from(addr);
-        self.allowed_ips.iter().any(|net| net.contains(addr))
-    }
 }
 
 impl From<PeerConfig> for Peer {
     fn from(peer: PeerConfig) -> Self {
         Peer {
             pub_key: peer.pub_key,
-            allowed_ips: peer.allowed_ips,
             endpoint: peer.endpoint.into(),
             state: Mutex::new(PeerState::default()),
         }
